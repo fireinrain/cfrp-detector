@@ -265,6 +265,60 @@ func DetectBatch(targets []BatchTarget, domain string, concurrency int) []BatchR
 	return finalResults
 }
 
+// AutoDetectBatch 自动计算合适的并发数执行多目标检测
+// 算法：根据任务数量自适应调节，保障检测速度并防止触发 OS 句柄限制，最大线程数限制在 256
+func AutoDetectBatch(targets []BatchTarget, domain string) []BatchResult {
+	total := len(targets)
+	if total == 0 {
+		return []BatchResult{}
+	}
+
+	// 根据目标数量动态分配并发数，假设每个协程大约处理 5 个任务较为平滑
+	concurrency := total / 5
+
+	// 设置下限：即使目标很少，也至少保持 10 并发的基础窗口（实际会被下面限制为 total）
+	if concurrency < 10 {
+		concurrency = 10
+	}
+
+	// 设置上限：最大不超过 256
+	if concurrency > 256 {
+		concurrency = 256
+	}
+
+	// 如果计算出的并发数依然大于总任务数，直接等同于任务数
+	if concurrency > total {
+		concurrency = total
+	}
+
+	return DetectBatch(targets, domain, concurrency)
+}
+
+// AutoDetectBatchSimple 是提供给直接传入 IP:Port 字符串切片的一个便利方法
+func AutoDetectBatchSimple(ipPorts []string, defaultPort int, domain string) []BatchResult {
+	var targets []BatchTarget
+	for _, ipPort := range ipPorts {
+		ip := ipPort
+		port := defaultPort
+
+		// 简单解析可选的自定义端口 (例如 "1.1.1.1:443")
+		if strings.Contains(ipPort, ":") {
+			parsedIP, parsedPort, err := net.SplitHostPort(ipPort)
+			if err == nil {
+				ip = parsedIP
+				fmt.Sscanf(parsedPort, "%d", &port)
+			}
+		}
+
+		targets = append(targets, BatchTarget{
+			IP:   ip,
+			Port: port,
+		})
+	}
+
+	return AutoDetectBatch(targets, domain)
+}
+
 type tlsResult struct {
 	sni   string
 	state *tls.ConnectionState

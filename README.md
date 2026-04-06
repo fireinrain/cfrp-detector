@@ -122,6 +122,56 @@ func main() {
 }
 ```
 
+
+#### Auto Batch Detection (Adaptive Concurrency)
+
+```go
+func main() {
+    // Method 1: Using standard BatchTarget structs
+    targets := []cfrpdetector.BatchTarget{
+    {IP: "1.1.1.1", Port: 443},
+    {IP: "104.16.1.1", Port: 443},
+    }
+    
+    // AutoDetectBatch automatically calculates optimal concurrency (max 256)
+    results1 := cfrpdetector.AutoDetectBatch(targets, "example.com")
+    
+    // Method 2: Convenience method for raw IP:Port strings
+    ipPorts := []string{"1.1.1.1:443", "104.16.1.1", "8.8.8.8"}
+    
+    // AutoDetectBatchSimple parses strings and calculates concurrency automatically.
+    // The second argument '443' acts as the default fallback port.
+    results2 := cfrpdetector.AutoDetectBatchSimple(ipPorts, 443, "example.com")
+    
+    // ... process results as usual
+}
+
+```
+
+#### Simple batch ips
+```go
+func main() {
+    // 1. 准备你的 IP 列表 (支持混合格式)
+    ipList := []string{
+    "1.1.1.1",              // 纯 IP，会自动加上你设置的默认端口
+    "104.16.2.2:8443",      // 自带端口，会优先使用这里的 8443
+    "8.8.8.8",              // 随便混入一个非 CF IP 用于测试
+    "[2606:4700::1111]:443",// 同样支持 IPv6 格式
+    }
+    
+    // 2. 设置检测参数
+    defaultPort := 443          // 如果切片里的字符串没写端口，就默认用 443
+    domain := "example.com"     // 你放在 Cloudflare 上的域名 (用于验证可用性)
+    
+    // 3. 一键调用 (它会自动计算最佳并发数并执行)
+    fmt.Printf("开始检测 %d 个目标...\n", len(ipList))
+    results := cfrpdetector.AutoDetectBatchSimple(ipList, defaultPort, domain)
+}
+
+
+```
+
+
 ## Project Structure
 
 - `detector.go`: The core library implementation.
