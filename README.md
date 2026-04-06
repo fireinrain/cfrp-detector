@@ -4,6 +4,7 @@ A Go library and CLI tool to detect if a given IP address belongs to the Cloudfl
 
 ## Features
 
+- **Automatic Protocol Detection**: Supports both TLS (HTTPS) and non-TLS (HTTP) Cloudflare CDN ports (e.g., 80, 8080, 8880, etc.).
 - **Official CIDR Check**: Verifies if the IP is within Cloudflare's published IPv4/IPv6 ranges.
 - **TLS Fingerprinting**: Probes the target port for Cloudflare-specific TLS certificate traits.
 - **HTTP Header Analysis**: Inspects HTTP response headers (e.g., `Server: cloudflare`, `CF-RAY`) to confirm Cloudflare presence.
@@ -19,7 +20,7 @@ To install the command-line tool, you can clone the repository and build it:
 ```bash
 git clone https://github.com/your-username/cfrp-detector.git
 cd cfrp-detector
-go build -o cf-detector ./cmd/cmd.go
+go build -o cfrp-detector ./cmd/cmd.go
 ```
 
 ### Library
@@ -38,23 +39,49 @@ go get github.com/your-username/cfrp-detector
 >
 > If `Is Usable` is false, the IP might belong to Cloudflare but is likely blocking your specific domain or SNI.
 
+### Performance & Best Practices (Go Library)
+
+As a senior developer, here are some tips for using this library efficiently:
+
+- **Shared Resources**: The library uses a package-level shared `http.Client` and `http.Transport` with connection pooling enabled.
+- **Cache Management**: Data (IP ranges and locations) is cached both in-memory and on-disk (`cfrpdata/`). Disk cache for IP ranges lasts 7 days, and locations last 3 days.
+- **Concurrency**: `Detect` is thread-safe and can be called from multiple goroutines simultaneously.
+- **Timeouts**: Default timeouts are tuned for a balance between reliability and performance (3s for dial, 10s total).
+
 ### Command Line Interface
 
 ```bash
-./cf-detector -ip <target-ip> [-port <port>] [-domain <your-domain.com>]
+./cfrp-detector [options] [target1 target2...]
 ```
 
-- `-ip`: The IP address you want to probe.
-- `-port`: (Optional) The port to check (default: 443).
-- `-domain`: (Optional) Your domain hosted on Cloudflare. Providing this allows the tool to verify if the IP is "usable" for your specific configuration by attempting a full SNI/Host handshake.
+> [!WARNING]
+> **Important**: Due to Go's `flag` package logic, all named options (like `-domain`, `-o`, `-i`) **MUST** be placed before the positional IP:Port arguments.
 
-**Example:**
+- **Options**:
+    - `-i`: Path to an input file (CSV or TXT).
+        - CSV format: `ip,port`
+        - TXT format: supports `ip:port`, `ip port`, or `ip,port`.
+    - `-o`: Path to the output CSV file where results will be saved.
+    - `-domain`: (Optional) Your domain hosted on Cloudflare to verify specific usability.
+    - `-c`: (Optional) Number of concurrent detection tasks (default: 10).
+- **Positional Arguments**: One or more `IP:Port` targets. Supports comma-separated strings.
+
+**Examples:**
+
 ```bash
-./cf-detector -ip 104.16.123.1 -domain example.com
+# Single target (Option before target)
+./cfrp-detector -domain example.com 1.1.1.1:443
+
+# Multiple targets via arguments (Options before targets)
+./cfrp-detector -o results.csv 1.1.1.1:443 1.0.0.1:443,8.8.8.8:53
+
+# Batch processing from file
+./cfrp-detector -i targets.txt -domain myapp.com -o out.csv -c 20
 ```
 
 ### Go Library
 
+#### Single Detection
 ```go
 package main
 
@@ -65,26 +92,32 @@ import (
 )
 
 func main() {
-    ip := "1.1.1.1"
-    port := 443
-    domain := "example.com"
-
-    result, err := cfrpdetector.Detect(ip, port, domain)
+    result, err := cfrpdetector.Detect("1.1.1.1", 443, "example.com")
     if err != nil {
         log.Fatalf("Detection failed: %v", err)
     }
+    // ... process result
+}
+```
 
-    if result.IsCloudflareEdge {
-        fmt.Printf("IP %s is a Cloudflare edge node!\n", ip)
-        if result.IsUsable {
-            fmt.Println("✅ Successfully routed traffic using your domain.")
+#### Batch Detection
+```go
+func main() {
+    targets := []cfrpdetector.BatchTarget{
+        {IP: "1.1.1.1", Port: 443},
+        {IP: "104.16.1.1", Port: 443},
+    }
+    
+    // Perform concurrent detection using the library
+    results := cfrpdetector.DetectBatch(targets, "example.com", 10)
+    
+    for _, res := range results {
+        if res.Error != nil {
+            fmt.Printf("Target %s failed: %v\n", res.Target.IP, res.Error)
+            continue
         }
-        if result.EdgeInfo != nil {
-            fmt.Printf("Data Center: %s (%s, %s)\n", 
-                result.EdgeInfo.ColoCode, 
-                result.EdgeInfo.City, 
-                result.EdgeInfo.Country)
-        }
+        fmt.Printf("Target %s | IsCF: %v | Usable: %v\n", 
+            res.Target.IP, res.Result.IsCloudflareEdge, res.Result.IsUsable)
     }
 }
 ```

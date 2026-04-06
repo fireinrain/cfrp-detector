@@ -35,6 +35,25 @@ var (
 	locMutex      sync.RWMutex
 
 	cacheDuration = 24 * time.Hour
+
+	// Shared HTTP client and transport for performance (connection pooling)
+	sharedTransport = &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   3 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+
+	httpClient = &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: sharedTransport,
+	}
 )
 
 // Result holds the detection outcome
@@ -42,10 +61,24 @@ type Result struct {
 	IsCloudflareEdge bool
 	IsUsable         bool   // 是否真正能作为你的优选 IP 转发流量
 	HTTPStatusCode   int    // 返回的 HTTP 状态码
+	IsTLS            bool   // 是否支持 TLS
 	Confidence       string // High, Medium, Low
 	ConfidenceReason string // Explanation for the confidence level
 	Reason           []string
 	EdgeInfo         *EdgeInfo
+}
+
+// BatchTarget represents a target for batch detection
+type BatchTarget struct {
+	IP   string
+	Port int
+}
+
+// BatchResult represents the result of a batch detection task
+type BatchResult struct {
+	Target BatchTarget
+	Result *Result
+	Error  error
 }
 
 // EdgeInfo holds details about the Cloudflare edge node
@@ -75,65 +108,84 @@ func Detect(ip string, port int, domain string) (*Result, error) {
 		Reason:           []string{},
 	}
 
-	// 1. Check if IP is in Cloudflare CIDR ranges
+	// 1. Check if IP is in Cloudflare CIDR ranges (Parallelized)
 	inRange, err := IsCloudflareIP(ip)
 	if err != nil {
-		fmt.Printf("Warning: failed to check IP range: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Warning: failed to check IP range: %v\n", err)
 	}
+
+	cfTraits := 0
 	if inRange {
 		res.IsCloudflareEdge = true
 		res.Reason = append(res.Reason, "IP is within official Cloudflare CIDR ranges")
+		cfTraits++
 	}
 
-	// 2. Determine Protocol (HTTP or HTTPS)
+	// 2. Probe Protocol Support
 	probeHost := domain
 	if probeHost == "" {
 		probeHost = "www.cloudflare.com" // Default SNI/Host for probing
 	}
 
-	isTLS := false
-	if IsTLSPort(ip, port, probeHost) {
-		isTLS = true
-		// It's a TLS port, probe TLS details
-		tlsMatch, tlsReasons := ProbeTLS(ip, port, probeHost)
-		if tlsMatch {
-			res.Reason = append(res.Reason, tlsReasons...)
+	// Try TLS Handshake and remember the working SNI
+	workingSNI, tlsState, isTLS := probeTLSConcurrent(ip, port, domain)
+	res.IsTLS = isTLS
+
+	protocol := "http"
+	effectiveHost := probeHost
+	if isTLS {
+		protocol = "https"
+		effectiveHost = workingSNI
+		// Extract TLS details from the state we already captured
+		if tlsState != nil && len(tlsState.PeerCertificates) > 0 {
+			cert := tlsState.PeerCertificates[0]
+			tlsIsCF := false
+			if len(cert.Issuer.Organization) > 0 &&
+				strings.Contains(strings.ToLower(cert.Issuer.Organization[0]), "cloudflare") {
+				res.Reason = append(res.Reason, "TLS Certificate Issuer is Cloudflare")
+				tlsIsCF = true
+			}
+			if strings.Contains(strings.ToLower(cert.Subject.CommonName), "cloudflare") {
+				res.Reason = append(res.Reason, "TLS Certificate Subject CommonName contains cloudflare")
+				tlsIsCF = true
+			}
+			if tlsIsCF {
+				cfTraits++
+			}
 		}
 	}
 
-	// 3. Probe HTTP/HTTPS Application Layer
-	protocol := "http"
-	if isTLS {
-		protocol = "https"
-	}
-
-	isHTTP, httpReasons, statusCode := ProbeHTTP(ip, port, protocol, probeHost)
+	// 3. Probe HTTP Application Layer
+	// Reuse the working SNI/Protocol to avoid redundant retries
+	isHTTP, httpReasons, statusCode := ProbeHTTP(ip, port, protocol, effectiveHost)
 	res.HTTPStatusCode = statusCode
 	if isHTTP {
+		cfTraits++
+		res.Reason = append(res.Reason, fmt.Sprintf("Service detected on %s", strings.ToUpper(protocol)))
 		res.Reason = append(res.Reason, httpReasons...)
 	}
 
 	// 核心逻辑判断：是否可用 (200~399 视为可用)
+	// 注意：这里的日志不再计入 cfTraits，避免误判
 	if statusCode >= 200 && statusCode < 400 {
 		res.IsUsable = true
-		if domain != "" {
+		if domain != "" && effectiveHost == domain {
 			res.Reason = append(res.Reason, fmt.Sprintf("✅ 成功使用你的域名 SNI/Host 穿透并获得响应 (Status: %d)", statusCode))
 		} else {
-			res.Reason = append(res.Reason, fmt.Sprintf("✅ 成功通过默认域名 (%s) 获得响应 (Status: %d)", probeHost, statusCode))
+			res.Reason = append(res.Reason, fmt.Sprintf("✅ 成功通过域名 (%s) 获得响应 (Status: %d)", effectiveHost, statusCode))
 		}
 	} else if statusCode > 0 {
-		// 探测到了响应，但状态码不符合预期
 		res.IsUsable = false
-		if domain != "" {
+		if domain != "" && effectiveHost == domain {
 			res.Reason = append(res.Reason, fmt.Sprintf("❌ 域名请求被拒绝或后端异常 (Status: %d). 这通常是因为严格的 SNI 路由或反代黑名单。", statusCode))
 		} else {
-			res.Reason = append(res.Reason, fmt.Sprintf("❌ 默认域名请求返回异常 (Status: %d)", statusCode))
+			res.Reason = append(res.Reason, fmt.Sprintf("❌ 域名 (%s) 请求返回异常 (Status: %d)", effectiveHost, statusCode))
 		}
 	}
 
 	// Determine overall confidence
 	if inRange {
-		if isHTTP || (isTLS && len(res.Reason) > 1) {
+		if cfTraits > 1 {
 			res.Confidence = "High"
 			res.ConfidenceReason = "IP belongs to Cloudflare AND exhibits application-level traits (TLS/HTTP)"
 		} else {
@@ -141,21 +193,21 @@ func Detect(ip string, port int, domain string) (*Result, error) {
 			res.ConfidenceReason = "IP belongs to Cloudflare, but no active service traits detected"
 		}
 	} else {
-		if isHTTP || (isTLS && len(res.Reason) > 0) {
+		if cfTraits > 0 {
 			res.IsCloudflareEdge = true
 			res.Confidence = "Low"
 			res.ConfidenceReason = "IP NOT in official ranges, but exhibits strong Cloudflare traits (Proxy/SaaS IP)"
 			res.Reason = append(res.Reason, "IP NOT in official ranges, but behaves like Cloudflare")
 		} else {
+			res.IsCloudflareEdge = false
 			res.Confidence = "None"
 			res.ConfidenceReason = "IP is not in Cloudflare ranges and shows no Cloudflare traits"
 		}
 	}
 
-	// 4. Fetch Edge Info
+	// 4. Fetch Edge Info (Reuse working protocol and host)
 	if res.IsCloudflareEdge {
-		// 如果有自定义域名，用自定义域名去请求 /cdn-cgi/trace；否则用默认
-		edgeInfo := FetchEdgeInfo(ip, port, isTLS, probeHost)
+		edgeInfo := FetchEdgeInfo(ip, port, res.IsTLS, effectiveHost)
 		if edgeInfo != nil {
 			res.EdgeInfo = edgeInfo
 		}
@@ -164,29 +216,149 @@ func Detect(ip string, port int, domain string) (*Result, error) {
 	return res, nil
 }
 
+// DetectBatch performs detection on multiple targets concurrently
+func DetectBatch(targets []BatchTarget, domain string, concurrency int) []BatchResult {
+	if concurrency <= 0 {
+		concurrency = 10
+	}
+	if concurrency > len(targets) {
+		concurrency = len(targets)
+	}
+
+	jobs := make(chan BatchTarget, len(targets))
+	results := make(chan BatchResult, len(targets))
+	var wg sync.WaitGroup
+
+	// Start workers
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for target := range jobs {
+				res, err := Detect(target.IP, target.Port, domain)
+				results <- BatchResult{
+					Target: target,
+					Result: res,
+					Error:  err,
+				}
+			}
+		}()
+	}
+
+	// Push jobs
+	for _, t := range targets {
+		jobs <- t
+	}
+	close(jobs)
+
+	// Collector
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	var finalResults []BatchResult
+	for r := range results {
+		finalResults = append(finalResults, r)
+	}
+
+	return finalResults
+}
+
+type tlsResult struct {
+	sni   string
+	state *tls.ConnectionState
+	err   error
+}
+
+// probeTLSConcurrent tries multiple SNIs in parallel and returns the first success
+func probeTLSConcurrent(ip string, port int, domain string) (string, *tls.ConnectionState, bool) {
+	snis := []string{""}
+	if domain != "" {
+		snis = append([]string{domain}, snis...)
+	}
+	if domain != "www.cloudflare.com" {
+		snis = append(snis, "www.cloudflare.com")
+	}
+
+	resultChan := make(chan tlsResult, len(snis))
+	done := make(chan struct{})
+	defer close(done)
+
+	for _, sni := range snis {
+		go func(s string) {
+			state, err := IsTLSPortDetailed(ip, port, s, done)
+			select {
+			case resultChan <- tlsResult{s, state, err}:
+			case <-done:
+			}
+		}(sni)
+	}
+
+	successCount := 0
+	for i := 0; i < len(snis); i++ {
+		res := <-resultChan
+		if res.err == nil {
+			return res.sni, res.state, true
+		}
+		successCount++
+	}
+
+	return "", nil, false
+}
+
+// IsTLSPortDetailed performs a single TLS handshake and returns the connection state
+func IsTLSPortDetailed(ip string, port int, sni string, done chan struct{}) (*tls.ConnectionState, error) {
+	conf := &tls.Config{
+		InsecureSkipVerify: true,
+		ServerName:         sni,
+	}
+	dialer := &net.Dialer{Timeout: 2 * time.Second}
+
+	// Use a goroutine to allow cancellation via 'done' channel
+	type connRes struct {
+		conn net.Conn
+		err  error
+	}
+	c := make(chan connRes, 1)
+	go func() {
+		conn, err := tls.DialWithDialer(dialer, "tcp", fmt.Sprintf("%s:%d", ip, port), conf)
+		c <- connRes{conn, err}
+	}()
+
+	select {
+	case <-done:
+		return nil, fmt.Errorf("cancelled")
+	case res := <-c:
+		if res.err != nil {
+			return nil, res.err
+		}
+		defer res.conn.Close()
+		state := res.conn.(*tls.Conn).ConnectionState()
+		return &state, nil
+	}
+}
+
 // FetchEdgeInfo fetches the Cloudflare edge information for a given IP and port
 func FetchEdgeInfo(ip string, port int, isTLS bool, hostHeader string) *EdgeInfo {
 	info := &EdgeInfo{}
 
 	doFetch := func(currentHost string) error {
 		protocol := "http"
-		conf := &tls.Config{InsecureSkipVerify: true}
+		// Create a temporary client that reuses the shared transport but has custom TLS config
+		client := *httpClient
+		transport := sharedTransport.Clone()
 
 		if isTLS {
 			protocol = "https"
-			if currentHost != "" {
-				conf.ServerName = currentHost // Always inject SNI if we have a host!
+			transport.TLSClientConfig = &tls.Config{
+				InsecureSkipVerify: true,
+				ServerName:         currentHost,
 			}
 		}
+		client.Transport = transport
 
 		url := fmt.Sprintf("%s://%s:%d/cdn-cgi/trace", protocol, ip, port)
-
-		client := http.Client{
-			Timeout: 3 * time.Second,
-			Transport: &http.Transport{
-				TLSClientConfig: conf,
-			},
-		}
 
 		req, _ := http.NewRequest("GET", url, nil)
 		if currentHost != "" {
@@ -288,22 +460,10 @@ func loadCFLocations() ([]CFLocation, error) {
 	return locs, nil
 }
 
-// IsTLSPort actively probes if the port speaks TLS, injecting SNI if provided
+// IsTLSPort is deprecated, use probeTLSConcurrent instead or rely on Detect logic
 func IsTLSPort(ip string, port int, domain string) bool {
-	conf := &tls.Config{
-		InsecureSkipVerify: true,
-	}
-	if domain != "" {
-		conf.ServerName = domain // 【关键】注入 SNI
-	}
-
-	dialer := &net.Dialer{Timeout: 2 * time.Second}
-	conn, err := tls.DialWithDialer(dialer, "tcp", fmt.Sprintf("%s:%d", ip, port), conf)
-	if err != nil {
-		return false
-	}
-	conn.Close()
-	return true
+	_, _, ok := probeTLSConcurrent(ip, port, domain)
+	return ok
 }
 
 // IsCloudflareIP checks if the given IP address is within Cloudflare's official CIDR ranges
@@ -328,7 +488,7 @@ func IsCloudflareIP(ipStr string) (bool, error) {
 
 func fetchOrLoad(url, prefix, ext string, maxAge time.Duration) ([]byte, error) {
 	if err := os.MkdirAll("cfrpdata", 0755); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("mkdir cfrpdata: %w", err)
 	}
 	files, err := os.ReadDir("cfrpdata")
 	var latestFile string
@@ -351,32 +511,40 @@ func fetchOrLoad(url, prefix, ext string, maxAge time.Duration) ([]byte, error) 
 	}
 
 	if latestFile != "" && time.Since(latestTime) < maxAge {
-		return os.ReadFile(filepath.Join("cfrpdata", latestFile))
+		data, err := os.ReadFile(filepath.Join("cfrpdata", latestFile))
+		if err == nil {
+			return data, nil
+		}
 	}
 
-	client := http.Client{Timeout: 10 * time.Second}
-	resp, err := client.Get(url)
+	resp, err := httpClient.Get(url)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("fetch %s: %w", url, err)
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fetch %s: status %d", url, resp.StatusCode)
+	}
+
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read body %s: %w", url, err)
 	}
 
 	today := time.Now().Format("2006-01-02")
 	newFilename := fmt.Sprintf("%s-%s%s", prefix, today, ext)
 	if err := os.WriteFile(filepath.Join("cfrpdata", newFilename), data, 0644); err != nil {
-		return nil, err
+		// Log error but don't fail, we have the data in memory
+		fmt.Fprintf(os.Stderr, "Warning: failed to save cache file %s: %v\n", newFilename, err)
 	}
 
+	// Cleanup old files
 	if files, err := os.ReadDir("cfrpdata"); err == nil {
 		for _, file := range files {
 			name := file.Name()
 			if name != newFilename && strings.HasPrefix(name, prefix+"-") && strings.HasSuffix(name, ext) {
-				os.Remove(filepath.Join("cfrpdata", name))
+				_ = os.Remove(filepath.Join("cfrpdata", name))
 			}
 		}
 	}
@@ -411,40 +579,56 @@ func getCFRanges() ([]netip.Prefix, error) {
 
 func loadCFRanges() ([]netip.Prefix, error) {
 	var prefixes []netip.Prefix
-	// Disk cache max age: 7 days for IP ranges
-	v4Data, err := fetchOrLoad(cfIPv4URL, "ips-v4", ".txt", 7*24*time.Hour)
-	if err != nil {
-		return nil, err
-	}
-	v4Lines := strings.Split(string(v4Data), "\n")
-	for _, ln := range v4Lines {
-		ln = strings.TrimSpace(ln)
-		if ln == "" {
-			continue
-		}
-		p, err := netip.ParsePrefix(ln)
-		if err == nil {
-			prefixes = append(prefixes, p)
-		}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+
+	urls := []struct {
+		url    string
+		prefix string
+	}{
+		{cfIPv4URL, "ips-v4"},
+		{cfIPv6URL, "ips-v6"},
 	}
 
-	v6Data, err := fetchOrLoad(cfIPv6URL, "ips-v6", ".txt", 7*24*time.Hour)
-	if err != nil {
-		return nil, err
+	errChan := make(chan error, len(urls))
+
+	for _, u := range urls {
+		wg.Add(1)
+		go func(u struct {
+			url    string
+			prefix string
+		}) {
+			defer wg.Done()
+			data, err := fetchOrLoad(u.url, u.prefix, ".txt", 7*24*time.Hour)
+			if err != nil {
+				errChan <- err
+				return
+			}
+			lines := strings.Split(string(data), "\n")
+			var localPrefixes []netip.Prefix
+			for _, ln := range lines {
+				ln = strings.TrimSpace(ln)
+				if ln == "" {
+					continue
+				}
+				p, err := netip.ParsePrefix(ln)
+				if err == nil {
+					localPrefixes = append(localPrefixes, p)
+				}
+			}
+			mu.Lock()
+			prefixes = append(prefixes, localPrefixes...)
+			mu.Unlock()
+		}(u)
 	}
-	v6Lines := strings.Split(string(v6Data), "\n")
-	for _, ln := range v6Lines {
-		ln = strings.TrimSpace(ln)
-		if ln == "" {
-			continue
-		}
-		p, err := netip.ParsePrefix(ln)
-		if err == nil {
-			prefixes = append(prefixes, p)
-		}
-	}
+
+	wg.Wait()
+	close(errChan)
 
 	if len(prefixes) == 0 {
+		if err, ok := <-errChan; ok {
+			return nil, err
+		}
 		return nil, fmt.Errorf("empty cidr list")
 	}
 	return prefixes, nil
@@ -455,23 +639,23 @@ func ProbeHTTP(ip string, port int, protocol string, domain string) (bool, []str
 	var reasons []string
 	url := fmt.Sprintf("%s://%s:%d", protocol, ip, port)
 
-	conf := &tls.Config{InsecureSkipVerify: true}
-	if domain != "" {
-		conf.ServerName = domain // Ensure SNI is injected
-	}
+	// Clone client and transport to set custom TLS config for this request
+	client := *httpClient
+	transport := sharedTransport.Clone()
 
-	client := http.Client{
-		Timeout: 3 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: conf,
-		},
+	if protocol == "https" {
+		transport.TLSClientConfig = &tls.Config{
+			InsecureSkipVerify: true,
+			ServerName:         domain,
+		}
 	}
+	client.Transport = transport
 
 	req, _ := http.NewRequest("GET", url, nil)
 	if domain != "" {
 		req.Host = domain // 【关键】注入 HTTP Host Header
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; CF-Detector/2.0)")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; CFRP-Detector/2.0)")
 
 	resp, err := client.Do(req)
 	if err != nil {

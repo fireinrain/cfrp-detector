@@ -1,61 +1,260 @@
 package main
 
 import (
+	"bufio"
+	"encoding/csv"
 	"flag"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 
-	"cfrp-detector"
+	cfrpdetector "cfrp-detector"
 )
 
+type Target struct {
+	IP   string
+	Port int
+}
+
+type JobResult struct {
+	Target Target
+	Result *cfrpdetector.Result
+	Err    error
+}
+
 func main() {
-	ipStr := flag.String("ip", "", "IP address to check")
-	port := flag.Int("port", 443, "Port to check (default 443)")
-	domain := flag.String("domain", "", "【关键】你托管在 Cloudflare 上的域名 (例如 example.com)")
+	domain := flag.String("domain", "", "Cloudflare domain to verify usability (e.g. example.com)")
+	inputFile := flag.String("i", "", "Input file containing IP:Port targets (CSV or TXT)")
+	outputFile := flag.String("o", "", "Output CSV file for results")
+	concurrency := flag.Int("c", 10, "Number of concurrent detection tasks")
 	flag.Parse()
 
-	if *ipStr == "" {
-		fmt.Println("Usage: cf-detector -ip <ip> -port <port> [-domain <yourdomain.com>]")
+	// Pre-fetch CIDR data in background
+	go func() {
+		cfrpdetector.IsCloudflareIP("1.1.1.1")
+	}()
+
+	var targets []Target
+
+	// 1. Parse targets from positional arguments
+	args := flag.Args()
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		// Check if it's a standalone IP and the next arg is a port
+		if !strings.ContainsAny(arg, ":, ") && i+1 < len(args) {
+			if port, err := strconv.Atoi(args[i+1]); err == nil {
+				targets = append(targets, Target{IP: arg, Port: port})
+				i++ // skip next arg
+				continue
+			}
+		}
+
+		// Otherwise parse as a single string
+		parts := strings.Split(arg, ",")
+		for _, p := range parts {
+			if t, err := parseTarget(p); err == nil {
+				targets = append(targets, t)
+			}
+		}
+	}
+
+	// 2. Parse targets from input file
+	if *inputFile != "" {
+		fileTargets, err := parseInputFile(*inputFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error reading input file: %v\n", err)
+			os.Exit(1)
+		}
+		targets = append(targets, fileTargets...)
+	}
+
+	if len(targets) == 0 {
+		fmt.Println("Usage: cfrp-detector [options] [target1 target2...]")
+		fmt.Println("Options:")
+		flag.PrintDefaults()
+		fmt.Println("\nExamples:")
+		fmt.Println("  cfrp-detector 1.1.1.1:443 -domain example.com")
+		fmt.Println("  cfrp-detector 1.1.1.1 443 2.2.2.2:80 -o result.csv")
+		fmt.Println("  cfrp-detector -i ips.txt -o out.csv")
 		os.Exit(1)
 	}
 
 	if *domain == "" {
-		fmt.Println("⚠️ 警告: 未提供 -domain 参数。程序只能探测该 IP 是否属于 CF 节点，无法验证是否可用作你的优选 IP。")
-		fmt.Println("--------------------------------------------------")
+		fmt.Println("⚠️  Warning: No -domain provided. Usability check will use default domain.")
 	}
 
-	result, err := cfrpdetector.Detect(*ipStr, *port, *domain)
+	// 3. Convert to library targets and detect
+	libTargets := make([]cfrpdetector.BatchTarget, len(targets))
+	for i, t := range targets {
+		libTargets[i] = cfrpdetector.BatchTarget{IP: t.IP, Port: t.Port}
+	}
+
+	results := cfrpdetector.DetectBatch(libTargets, *domain, *concurrency)
+
+	// 4. Output results
+	var jobResults []JobResult
+	if len(targets) > 1 {
+		fmt.Printf("🚀 Detecting %d targets with concurrency %d...\n", len(targets), *concurrency)
+	}
+
+	for _, r := range results {
+		jr := JobResult{
+			Target: Target{IP: r.Target.IP, Port: r.Target.Port},
+			Result: r.Result,
+			Err:    r.Error,
+		}
+		jobResults = append(jobResults, jr)
+
+		if len(targets) == 1 {
+			printDetailedResult(jr, *domain)
+		}
+	}
+
+	if len(targets) > 1 {
+		fmt.Printf("✅ Detection complete. Processed %d targets.\n", len(targets))
+	}
+
+	// 5. Write to CSV if requested
+	if *outputFile != "" {
+		if err := writeResultsToCSV(*outputFile, jobResults, *domain); err != nil {
+			fmt.Fprintf(os.Stderr, "Error writing CSV: %v\n", err)
+		} else {
+			fmt.Printf("\n✅ Results saved to %s\n", *outputFile)
+		}
+	}
+}
+
+func parseTarget(s string) (Target, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return Target{}, fmt.Errorf("empty target")
+	}
+
+	// Try common delimiters: ':', ',', ' '
+	var ipPart, portPart string
+	if strings.Contains(s, ":") {
+		parts := strings.Split(s, ":")
+		ipPart, portPart = parts[0], parts[1]
+	} else if strings.Contains(s, ",") {
+		parts := strings.Split(s, ",")
+		ipPart, portPart = parts[0], parts[1]
+	} else if strings.Contains(s, " ") {
+		parts := strings.Fields(s)
+		if len(parts) >= 2 {
+			ipPart, portPart = parts[0], parts[1]
+		}
+	}
+
+	if ipPart == "" || portPart == "" {
+		return Target{}, fmt.Errorf("invalid target format: %s", s)
+	}
+
+	port, err := strconv.Atoi(portPart)
 	if err != nil {
-		fmt.Printf("Error detecting: %v\n", err)
-		os.Exit(1)
+		return Target{}, fmt.Errorf("invalid port: %s", portPart)
 	}
 
-	fmt.Printf("Target: %s:%d\n", *ipStr, *port)
-	fmt.Printf("Is Cloudflare Edge: %v\n", result.IsCloudflareEdge)
+	return Target{IP: ipPart, Port: port}, nil
+}
 
-	if *domain != "" {
-		fmt.Printf("Is Usable For '%s': %v (HTTP Status: %d)\n", *domain, result.IsUsable, result.HTTPStatusCode)
+func parseInputFile(path string) ([]Target, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	var targets []Target
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if t, err := parseTarget(line); err == nil {
+			targets = append(targets, t)
+		}
+	}
+	return targets, scanner.Err()
+}
+
+func printDetailedResult(jr JobResult, domain string) {
+	if jr.Err != nil {
+		fmt.Printf("❌ Target: %s:%d | Error: %v\n", jr.Target.IP, jr.Target.Port, jr.Err)
+		return
+	}
+
+	res := jr.Result
+	fmt.Printf("Target: %s:%d\n", jr.Target.IP, jr.Target.Port)
+	fmt.Printf("Is Cloudflare Edge: %v\n", res.IsCloudflareEdge)
+	fmt.Printf("Is TLS Port:        %v\n", res.IsTLS)
+
+	if domain != "" {
+		fmt.Printf("Is Usable For '%s': %v (HTTP Status: %d)\n", domain, res.IsUsable, res.HTTPStatusCode)
 	} else {
 		fmt.Printf("Is Usable: (need pass domain param)\n")
 	}
 
-	fmt.Printf("Confidence: %s\n", result.Confidence)
-	if result.ConfidenceReason != "" {
-		fmt.Printf("Confidence Reason: %s\n", result.ConfidenceReason)
+	fmt.Printf("Confidence: %s\n", res.Confidence)
+	if res.ConfidenceReason != "" {
+		fmt.Printf("Confidence Reason: %s\n", res.ConfidenceReason)
 	}
 
-	if result.EdgeInfo != nil {
+	if res.EdgeInfo != nil {
 		fmt.Println("Edge Node Info:")
-		fmt.Printf("  - Data Center: %s\n", result.EdgeInfo.ColoCode)
-		fmt.Printf("  - Region:      %s\n", result.EdgeInfo.Country)
-		fmt.Printf("  - City:        %s\n", result.EdgeInfo.City)
-		fmt.Printf("  - Latency:     %v\n", result.EdgeInfo.Latency)
+		fmt.Printf("  - Data Center: %s\n", res.EdgeInfo.ColoCode)
+		fmt.Printf("  - Region:      %s\n", res.EdgeInfo.Country)
+		fmt.Printf("  - City:        %s\n", res.EdgeInfo.City)
+		fmt.Printf("  - Latency:     %v\n", res.EdgeInfo.Latency)
 	}
 
-	if len(result.Reason) > 0 {
+	if len(res.Reason) > 0 {
 		fmt.Println("Detailed Evidence:")
-		for _, r := range result.Reason {
+		for _, r := range res.Reason {
 			fmt.Printf("  - %s\n", r)
 		}
 	}
+}
+
+func writeResultsToCSV(path string, results []JobResult, domain string) error {
+	file, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	writer := csv.NewWriter(file)
+	defer writer.Flush()
+
+	// Header
+	header := []string{"IP", "Port", "IsCloudflare", "IsTLS", "IsUsable", "StatusCode", "Colo", "Country", "City", "Latency", "Confidence"}
+	if err := writer.Write(header); err != nil {
+		return err
+	}
+
+	for _, jr := range results {
+		if jr.Err != nil {
+			continue
+		}
+		res := jr.Result
+		row := []string{
+			jr.Target.IP,
+			strconv.Itoa(jr.Target.Port),
+			strconv.FormatBool(res.IsCloudflareEdge),
+			strconv.FormatBool(res.IsTLS),
+			strconv.FormatBool(res.IsUsable),
+			strconv.Itoa(res.HTTPStatusCode),
+		}
+
+		if res.EdgeInfo != nil {
+			row = append(row, res.EdgeInfo.ColoCode, res.EdgeInfo.Country, res.EdgeInfo.City, res.EdgeInfo.Latency.String())
+		} else {
+			row = append(row, "", "", "", "")
+		}
+		row = append(row, res.Confidence)
+
+		if err := writer.Write(row); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
