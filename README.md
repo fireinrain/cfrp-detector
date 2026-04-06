@@ -31,6 +31,13 @@ go get github.com/your-username/cfrp-detector
 
 ## Usage
 
+> [!IMPORTANT]
+> A node is considered a **truly useful CFRP node** only if:
+> 1. `Is Cloudflare Edge` is **true** (The IP belongs to Cloudflare).
+> 2. `Is Usable` is **true** (Traffic can be successfully routed through your domain).
+>
+> If `Is Usable` is false, the IP might belong to Cloudflare but is likely blocking your specific domain or SNI.
+
 ### Command Line Interface
 
 ```bash
@@ -54,8 +61,7 @@ package main
 import (
     "fmt"
     "log"
-
-    "github.com/your-username/cfrp-detector"
+    "github.com/fireinrain/cfrp-detector"
 )
 
 func main() {

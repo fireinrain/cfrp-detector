@@ -35,6 +35,8 @@ func main() {
 
 	if *domain != "" {
 		fmt.Printf("Is Usable For '%s': %v (HTTP Status: %d)\n", *domain, result.IsUsable, result.HTTPStatusCode)
+	} else {
+		fmt.Printf("Is Usable: (need pass domain param)\n")
 	}
 
 	fmt.Printf("Confidence: %s\n", result.Confidence)
