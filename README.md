@@ -249,6 +249,149 @@ func main() {
 - `cmd/cmd.go`: CLI implementation with support for multiple input/output formats.
 - `cfrpdata/`: Directory for cached IP ranges and location metadata.
 
+## Speed Test Features
+
+The library now includes a comprehensive speed testing functionality to help you evaluate the performance of Cloudflare edge nodes.
+
+### Simple Speed Test
+
+The `BatchSpeedTestSimple` function allows you to directly test the download speed of IP:Port combinations without prior Cloudflare detection.
+
+```go
+func main() {
+    // 准备 IP 列表
+    ipList := []string{
+        "1.1.1.1:443",
+        "104.16.2.2:443",
+        "104.16.3.3:443",
+    }
+    
+    // 测速参数
+    defaultPort := 443
+    targetURL := "speed.cloudflare.com/__down?bytes=10485760" // 10MB test file
+    concurrency := 10 // 并发测速数
+    threadsPerIP := 5 // 每个 IP 的测速线程数
+    isTLS := true // 使用 HTTPS
+    
+    // 执行测速
+    results := cfrpdetector.BatchSpeedTestSimple(ipList, defaultPort, targetURL, concurrency, threadsPerIP, isTLS)
+    
+    // 输出结果
+    fmt.Println("\n测速结果 (按速度降序):")
+    for i, result := range results {
+        fmt.Printf("%d. %s:%d - %.2f kB/s\n", i+1, result.IP, result.Port, result.DownloadSpeed)
+    }
+}
+```
+
+### Speed Test Parameters
+
+- `ipPorts`: Slice of IP:Port strings
+- `defaultPort`: Default port to use if not specified in strings
+- `targetURL`: URL of the test file to download
+- `concurrency`: Number of concurrent speed tests
+- `threadsPerIP`: Number of download threads per IP
+- `isTLS`: Whether to use HTTPS for the speed test
+
+### Speed Test Results
+
+The `SimpleSpeedResult` struct contains:
+- `IP`: The IP address tested
+- `Port`: The port tested
+- `DownloadSpeed`: Download speed in kB/s
+
+## Fast Detector Features
+
+The library now includes a high-performance `fast_detector` module that provides extremely fast Cloudflare edge node detection and speed testing capabilities.
+
+### Key Features
+
+- **Ultra-fast Detection**: Uses a "one-hit" approach that sends only a single `/cdn-cgi/trace` request and immediately discards failed attempts
+- **High Concurrency**: Supports very high concurrency levels (default 100) for batch processing
+- **Efficient Connection Handling**: Uses connection hijacking to avoid secondary dialing
+- **File Descriptor Optimization**: Automatically increases system file descriptor limits for better performance
+- **Adaptive Concurrency**: Automatically calculates optimal concurrency based on task size
+
+### Fast Detection Usage
+
+```go
+func main() {
+    // 准备 IP 列表
+    ipList := []string{
+        "1.1.1.1:443",
+        "104.16.2.2:443",
+        "104.16.3.3:443",
+    }
+    
+    // 配置参数
+    defaultPort := 443
+    domain := "example.com" // 你的 Cloudflare 域名
+    isTLS := true // 使用 HTTPS
+    
+    // 执行极速探测
+    results := cfrpdetector.AutoFastDetectBatchSimple(ipList, defaultPort, domain, isTLS)
+    
+    // 输出结果
+    fmt.Println("\n极速探测结果:")
+    for _, res := range results {
+        if res.Error != nil {
+            fmt.Printf("%s:%d - Error: %v\n", res.Target.IP, res.Target.Port, res.Error)
+            continue
+        }
+        
+        if res.Result.IsCloudflareEdge && res.Result.IsUsable {
+            fmt.Printf("%s:%d - Cloudflare Edge: %v | Usable: %v | Colo: %s | Latency: %v\n", 
+                res.Target.IP, res.Target.Port, 
+                res.Result.IsCloudflareEdge, res.Result.IsUsable,
+                res.Result.EdgeInfo.ColoCode, res.Result.EdgeInfo.Latency)
+        }
+    }
+}
+```
+
+### Fast Speed Test Usage
+
+```go
+func main() {
+    // 先执行极速探测
+    ipList := []string{
+        "1.1.1.1:443",
+        "104.16.2.2:443",
+        "104.16.3.3:443",
+    }
+    
+    results := cfrpdetector.AutoFastDetectBatchSimple(ipList, 443, "example.com", true)
+    
+    // 对探测结果进行极速测速
+    targetURL := "speed.cloudflare.com/__down?bytes=10485760" // 10MB test file
+    speedResults := cfrpdetector.AutoFastSpeedTestBatchKept(results, targetURL, true)
+    
+    // 输出测速结果
+    fmt.Println("\n极速测速结果 (按速度降序):")
+    for _, res := range speedResults {
+        if res.Error != nil || res.Result == nil || !res.Result.IsUsable {
+            continue
+        }
+        
+        speed := res.Result.EdgeInfo.DownloadSpeed
+        fmt.Printf("%s:%d - %.2f B/s | Colo: %s | Latency: %v\n", 
+            res.Target.IP, res.Target.Port, 
+            speed, res.Result.EdgeInfo.ColoCode, res.Result.EdgeInfo.Latency)
+    }
+}
+```
+
+### Fast Detector Functions
+
+- **`FastDetect`**: Performs ultra-fast single target detection
+- **`FastDetectBatch`**: Performs high-concurrency batch detection
+- **`AutoFastDetectBatch`**: Adaptive concurrency version of batch detection
+- **`AutoFastDetectBatchSimple`**: Convenience method for string IP:Port formats
+- **`FastSpeedTestSingleIP`**: Ultra-fast single IP speed test
+- **`FastSpeedTestBatchKept`**: High-concurrency batch speed test
+- **`AutoFastSpeedTestBatchKept`**: Adaptive concurrency version of batch speed test
+- **`IncreaseFDLimit`**: Increases system file descriptor limits for better performance
+
 ## License
 
 MIT License

@@ -81,6 +81,8 @@ func main() {
 		cfg.Domain = "www.cloudflare.com"
 	}
 
+	cfrpdetector.IncreaseFDLimit(10000)
+
 	// 2. 执行核心检测逻辑
 	jobResults := executeDetection(targets, cfg)
 
@@ -113,6 +115,7 @@ func executeSpeedTest(results []JobResult, cfg Config) []JobResult {
 
 	// 3. 一键调用，返回的已经是更新且排好序的全量数据
 	speedResults := cfrpdetector.AutoBatchSpeedTestKept(libTargets, targetURL, cfg.Speedtest, true)
+	//speedResults := cfrpdetector.AutoFastSpeedTestBatchKept(libTargets, targetURL, true)
 
 	// 4. 转换回 JobResult 并返回
 	var finalJobResults []JobResult
@@ -343,8 +346,11 @@ func executeDetection(targets []Target, cfg Config) []JobResult {
 	var results []cfrpdetector.BatchResult
 	if cfg.Concurrency > 1 {
 		results = cfrpdetector.DetectBatch(libTargets, cfg.Domain, cfg.Concurrency)
+		//results = cfrpdetector.FastDetectBatch(libTargets, cfg.Domain, true, cfg.Concurrency)
 	} else {
 		results = cfrpdetector.AutoDetectBatch(libTargets, cfg.Domain)
+		//results = cfrpdetector.AutoFastDetectBatch(libTargets, cfg.Domain, true)
+
 	}
 
 	jobResults := make([]JobResult, 0, len(results))
