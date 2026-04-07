@@ -40,6 +40,7 @@ var (
 	cacheDuration = 24 * time.Hour
 
 	// Shared HTTP client and transport for performance (connection pooling)
+	// 这个连接池保留给 fetchOrLoad 使用，因为下载静态文件需要复用连接
 	sharedTransport = &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
@@ -54,7 +55,7 @@ var (
 	}
 
 	httpClient = &http.Client{
-		Timeout:   10 * time.Second,
+		Timeout:   3 * time.Second,
 		Transport: sharedTransport,
 	}
 )
@@ -274,7 +275,8 @@ func DetectBatch(targets []BatchTarget, domain string, concurrency int) []BatchR
 		close(results)
 	}()
 
-	var finalResults []BatchResult
+	// 优化：预分配切片容量，减少底层扩容带来的内存抖动
+	finalResults := make([]BatchResult, 0, len(targets))
 	for r := range results {
 		finalResults = append(finalResults, r)
 	}
@@ -396,7 +398,16 @@ func IsTLSPortDetailed(ip string, port int, sni string, done chan struct{}) (*tl
 	c := make(chan connRes, 1)
 	go func() {
 		conn, err := tls.DialWithDialer(dialer, "tcp", fmt.Sprintf("%s:%d", ip, port), conf)
-		c <- connRes{conn, err}
+
+		// 优化：修复 Goroutine 泄露与文件句柄泄露。
+		// 如果 done channel 被关闭，必须手动关闭刚刚建立的 conn，否则会打爆系统的 FD 限制。
+		select {
+		case c <- connRes{conn, err}:
+		case <-done:
+			if err == nil && conn != nil {
+				conn.Close()
+			}
+		}
 	}()
 
 	select {
@@ -418,9 +429,16 @@ func FetchEdgeInfo(ip string, port int, isTLS bool, hostHeader string) *EdgeInfo
 
 	doFetch := func(currentHost string) error {
 		protocol := "http"
-		// Create a temporary client that reuses the shared transport but has custom TLS config
-		client := *httpClient
-		transport := sharedTransport.Clone()
+
+		// 优化：针对单次探测任务构建轻量级的、无 Keep-Alive 的连接
+		// 抛弃 sharedTransport.Clone() 防止严重 GC 开销和无意义的连接池驻留
+		transport := &http.Transport{
+			DialContext: (&net.Dialer{
+				Timeout: 3 * time.Second,
+			}).DialContext,
+			TLSHandshakeTimeout: 3 * time.Second,
+			DisableKeepAlives:   true, // 打完就跑，不保留连接池
+		}
 
 		if isTLS {
 			protocol = "https"
@@ -429,7 +447,11 @@ func FetchEdgeInfo(ip string, port int, isTLS bool, hostHeader string) *EdgeInfo
 				ServerName:         currentHost,
 			}
 		}
-		client.Transport = transport
+
+		client := &http.Client{
+			Timeout:   3 * time.Second,
+			Transport: transport,
+		}
 
 		url := fmt.Sprintf("%s://%s:%d/cdn-cgi/trace", protocol, ip, port)
 
@@ -732,9 +754,15 @@ func ProbeHTTP(ip string, port int, protocol string, domain string) (bool, []str
 	var reasons []string
 	url := fmt.Sprintf("%s://%s:%d", protocol, ip, port)
 
-	// Clone client and transport to set custom TLS config for this request
-	client := *httpClient
-	transport := sharedTransport.Clone()
+	// 优化：针对单次探测任务构建轻量级的、无 Keep-Alive 的连接
+	// 抛弃 sharedTransport.Clone() 防止严重 GC 开销和无意义的连接池驻留
+	transport := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout: 3 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout: 3 * time.Second,
+		DisableKeepAlives:   true, // 打完就跑，不保留连接池
+	}
 
 	if protocol == "https" {
 		transport.TLSClientConfig = &tls.Config{
@@ -742,7 +770,11 @@ func ProbeHTTP(ip string, port int, protocol string, domain string) (bool, []str
 			ServerName:         domain,
 		}
 	}
-	client.Transport = transport
+
+	client := &http.Client{
+		Timeout:   3 * time.Second,
+		Transport: transport,
+	}
 
 	req, _ := http.NewRequest("GET", url, nil)
 	if domain != "" {
