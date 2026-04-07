@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -19,11 +20,13 @@ import (
 // -----------------------------------------------------------------------------
 
 type Config struct {
-	Domain      string
-	InputFile   string
-	OutputFile  string
-	Concurrency int
-	Args        []string
+	Domain       string
+	InputFile    string
+	OutputFile   string
+	Concurrency  int
+	Speedtest    int
+	SpeedtestUrl string
+	Args         []string
 }
 
 type Target struct {
@@ -49,6 +52,7 @@ type ExportRecord struct {
 	Country          string `json:"country,omitempty"`
 	City             string `json:"city,omitempty"`
 	Latency          string `json:"latency,omitempty"`
+	DownloadSpeed    string `json:"download_speed,omitempty"`
 	Confidence       string `json:"confidence"`
 	Error            string `json:"error,omitempty"`
 }
@@ -63,13 +67,13 @@ func main() {
 	// 1. 收集目标 (统一处理命令行参数与多格式文件输入)
 	targets, err := collectTargets(cfg)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error collecting targets: %v\n", err)
-		os.Exit(1)
+		fmt.Printf("Error collecting targets: %v\n", err)
+		return
 	}
 
 	if len(targets) == 0 {
 		printUsage()
-		os.Exit(1)
+		return
 	}
 
 	if cfg.Domain == "" {
@@ -80,8 +84,47 @@ func main() {
 	// 2. 执行核心检测逻辑
 	jobResults := executeDetection(targets, cfg)
 
-	// 3. 输出结果 (控制台打印 & 多格式文件导出)
+	// 3. 执行测速逻辑 (如果启用了测速)
+	if cfg.Speedtest > 0 {
+		jobResults = executeSpeedTest(jobResults, cfg)
+	}
+
+	// 4. 输出结果 (控制台打印 & 多格式文件导出)
 	handleOutput(targets, jobResults, cfg)
+}
+
+func executeSpeedTest(results []JobResult, cfg Config) []JobResult {
+	// 1. 准备测速参数
+	targetURL := cfg.SpeedtestUrl
+	if targetURL == "" {
+		// 【修复3】替换为具体字符串，避免未定义常量导致的编译错误
+		targetURL = cfrpdetector.SpeedTestUrl
+	}
+
+	// 2. 转换为库模型
+	var libTargets []cfrpdetector.BatchResult
+	for _, jr := range results {
+		libTargets = append(libTargets, cfrpdetector.BatchResult{
+			Target: cfrpdetector.BatchTarget{IP: jr.Target.IP, Port: jr.Target.Port},
+			Result: jr.Result,
+			Error:  jr.Err,
+		})
+	}
+
+	// 3. 一键调用，返回的已经是更新且排好序的全量数据
+	speedResults := cfrpdetector.AutoBatchSpeedTestKept(libTargets, targetURL, cfg.Speedtest, true)
+
+	// 4. 转换回 JobResult 并返回
+	var finalJobResults []JobResult
+	for _, sr := range speedResults {
+		finalJobResults = append(finalJobResults, JobResult{
+			Target: Target{IP: sr.Target.IP, Port: sr.Target.Port},
+			Result: sr.Result,
+			Err:    sr.Error,
+		})
+	}
+
+	return finalJobResults
 }
 
 // -----------------------------------------------------------------------------
@@ -103,6 +146,12 @@ func parseFlags() Config {
 	flag.IntVar(&cfg.Concurrency, "con", 1, "Number of concurrent detection tasks")
 	flag.IntVar(&cfg.Concurrency, "c", 1, "Shorthand for -con")
 
+	flag.IntVar(&cfg.Speedtest, "speedtest", 0, "thread of speedtest per IP, 0 is no speedtest")
+	flag.IntVar(&cfg.Speedtest, "s", 0, "Shorthand for -speedtest")
+
+	flag.StringVar(&cfg.SpeedtestUrl, "speedtesturl", "", "Speedtest URL to use for download speed measurement")
+	flag.StringVar(&cfg.SpeedtestUrl, "surl", "", "Shorthand for -speedtesturl")
+
 	flag.Parse()
 	cfg.Args = flag.Args()
 
@@ -111,15 +160,29 @@ func parseFlags() Config {
 
 func printUsage() {
 	fmt.Println("Usage: cfrp-detector [options] [target1 target2...]")
-	fmt.Println("Options:")
+	fmt.Println("\nOptions:")
 	flag.PrintDefaults()
+
 	fmt.Println("\nExamples:")
+	fmt.Println("  [基础探测]")
 	fmt.Println("  cfrp-detector 1.1.1.1:443")
-	fmt.Println("  cfrp-detector 1.1.1.1:443 1.1.1.2:443")
+	fmt.Println("  cfrp-detector 1.1.1.1:443 1.0.0.1:443")
+	fmt.Println("  cfrp-detector 1.1.1.1 443 2.2.2.2:80")
+
+	fmt.Println("\n  [可用性穿透测试]")
 	fmt.Println("  cfrp-detector 1.1.1.1:443 -d example.com")
+
+	fmt.Println("\n  [批量处理与文件导出 (支持 TXT/CSV/JSON)]")
 	fmt.Println("  cfrp-detector -i ips.txt -o out.csv")
 	fmt.Println("  cfrp-detector -i ips.json -o out.json -c 50")
-	fmt.Println("  cfrp-detector 1.1.1.1 443 2.2.2.2:80 -o result.txt")
+
+	fmt.Println("\n  [高阶: 探测 + 并发测速优选流水线]")
+	fmt.Println("  # 对单个 IP 启动 5 个线程测速")
+	fmt.Println("  cfrp-detector 1.1.1.1:443 -s 5")
+	fmt.Println("  # 100并发探测文件内 IP，对存活节点分配 3 线程测速，并导出 CSV")
+	fmt.Println("  cfrp-detector -i ips.txt -o best_ips.csv -c 100 -s 3")
+	fmt.Println("  # 使用自定义测速文件地址")
+	fmt.Println("  cfrp-detector -i ips.txt -s 4 -surl domain.com/100MB.bin")
 }
 
 // -----------------------------------------------------------------------------
@@ -236,13 +299,14 @@ func parseSingleTargetStr(s string) (Target, error) {
 
 	var ipPart, portPart string
 
+	// 【修复4】精简正则判断逻辑：Fields 会自动处理空格和制表符(\t)
 	if strings.Contains(s, ":") {
 		parts := strings.Split(s, ":")
 		ipPart, portPart = parts[0], parts[1]
 	} else if strings.Contains(s, ",") {
 		parts := strings.Split(s, ",")
 		ipPart, portPart = parts[0], parts[1]
-	} else if strings.Contains(s, " ") {
+	} else if strings.ContainsAny(s, " \t") {
 		parts := strings.Fields(s)
 		if len(parts) >= 2 {
 			ipPart, portPart = parts[0], parts[1]
@@ -291,6 +355,21 @@ func executeDetection(targets []Target, cfg Config) []JobResult {
 			Err:    r.Error,
 		})
 	}
+
+	// 按照延迟从小到大排序 (针对尚未进行测速的初始情况)
+	sort.Slice(jobResults, func(i, j int) bool {
+		resI := jobResults[i].Result
+		resJ := jobResults[j].Result
+
+		if resI == nil || resI.EdgeInfo == nil {
+			return false
+		}
+		if resJ == nil || resJ.EdgeInfo == nil {
+			return true
+		}
+
+		return resI.EdgeInfo.Latency < resJ.EdgeInfo.Latency
+	})
 
 	return jobResults
 }
@@ -343,6 +422,12 @@ func printDetailedResult(jr JobResult, domain string) {
 		fmt.Printf("  - Region:      %s\n", res.EdgeInfo.Country)
 		fmt.Printf("  - City:        %s\n", res.EdgeInfo.City)
 		fmt.Printf("  - Latency:     %v\n", res.EdgeInfo.Latency)
+
+		// 如果有下载速度，一并打印
+		if res.EdgeInfo.DownloadSpeed > 0 {
+			speedKB := float64(res.EdgeInfo.DownloadSpeed) / 1024.0
+			fmt.Printf("  - Speed:       %.2f kB/s\n", speedKB)
+		}
 	}
 
 	if len(res.Reason) > 0 {
@@ -360,13 +445,11 @@ func printDetailedResult(jr JobResult, domain string) {
 func writeResultsToFile(path string, results []JobResult) error {
 	ext := strings.ToLower(filepath.Ext(path))
 
-	// 将内部业务结果转换为扁平化的导出模型
 	var records []ExportRecord
 	for _, jr := range results {
 		records = append(records, buildExportRecord(jr))
 	}
 
-	// 根据扩展名路由到相应的导出逻辑
 	switch ext {
 	case ".json":
 		return writeJSON(path, records)
@@ -374,7 +457,7 @@ func writeResultsToFile(path string, results []JobResult) error {
 		return writeTXT(path, records)
 	case ".csv":
 		fallthrough
-	default: // 默认 fallback 为 CSV 格式
+	default:
 		return writeCSV(path, records)
 	}
 }
@@ -391,6 +474,12 @@ func buildExportRecord(jr JobResult) ExportRecord {
 	}
 
 	res := jr.Result
+	// 【修复2】极端防御：如果底层返回了 nil Result，安全返回
+	if res == nil {
+		rec.Error = "Internal error: Result object is nil"
+		return rec
+	}
+
 	rec.IsCloudflareEdge = res.IsCloudflareEdge
 	rec.IsTLS = res.IsTLS
 	rec.IsUsable = res.IsUsable
@@ -402,6 +491,15 @@ func buildExportRecord(jr JobResult) ExportRecord {
 		rec.Country = res.EdgeInfo.Country
 		rec.City = res.EdgeInfo.City
 		rec.Latency = res.EdgeInfo.Latency.String()
+
+		// 格式化输出: int64 字节 -> kB/s，保留两位小数
+		// 【注意】前提是你的 detector.go 中，SpeedTestSingleIP 写入 DownloadSpeed 的是 Bytes/s！
+		if res.EdgeInfo.DownloadSpeed > 0 {
+			speedKB := res.EdgeInfo.DownloadSpeed
+			rec.DownloadSpeed = fmt.Sprintf("%.2fkB/s", speedKB)
+		} else {
+			rec.DownloadSpeed = "0.00kB/s"
+		}
 	}
 	return rec
 }
@@ -425,13 +523,27 @@ func writeTXT(path string, records []ExportRecord) error {
 	defer writer.Flush()
 
 	for _, rec := range records {
+		// 如果有错误，输出错误行
 		if rec.Error != "" {
 			writer.WriteString(fmt.Sprintf("%s:%d | Error: %s\n", rec.IP, rec.Port, rec.Error))
 			continue
 		}
 
-		line := fmt.Sprintf("%s:%d | CF: %v | Usable: %v | Status: %d | Colo: %s | Latency: %s\n",
-			rec.IP, rec.Port, rec.IsCloudflareEdge, rec.IsUsable, rec.StatusCode, rec.Colo, rec.Latency)
+		// 字段与 CSV 完全对齐，加入 TLS、Country、City、Confidence
+		line := fmt.Sprintf("%s:%d | CF: %v | TLS: %v | Usable: %v | Status: %d | Colo: %s | Loc: %s,%s | Latency: %s | Speed: %s | Conf: %s\n",
+			rec.IP,
+			rec.Port,
+			rec.IsCloudflareEdge,
+			rec.IsTLS,
+			rec.IsUsable,
+			rec.StatusCode,
+			rec.Colo,
+			rec.City,    // 新增
+			rec.Country, // 新增
+			rec.Latency,
+			rec.DownloadSpeed,
+			rec.Confidence, // 新增
+		)
 		writer.WriteString(line)
 	}
 	return nil
@@ -447,7 +559,7 @@ func writeCSV(path string, records []ExportRecord) error {
 	writer := csv.NewWriter(file)
 	defer writer.Flush()
 
-	header := []string{"IP", "Port", "IsCloudflare", "IsTLS", "IsUsable", "StatusCode", "Colo", "Country", "City", "Latency", "Confidence", "Error"}
+	header := []string{"IP", "Port", "IsCloudflare", "IsTLS", "IsUsable", "StatusCode", "Colo", "Country", "City", "Latency", "DownloadSpeed", "Confidence", "Error"}
 	if err := writer.Write(header); err != nil {
 		return err
 	}
@@ -464,6 +576,7 @@ func writeCSV(path string, records []ExportRecord) error {
 			rec.Country,
 			rec.City,
 			rec.Latency,
+			rec.DownloadSpeed,
 			rec.Confidence,
 			rec.Error,
 		}

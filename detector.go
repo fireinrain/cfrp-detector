@@ -1,6 +1,7 @@
 package cfrpdetector
 
 import (
+	"context"
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
@@ -11,8 +12,11 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -21,6 +25,7 @@ const (
 	cfIPv4URL      = "https://www.cloudflare.com/ips-v4"
 	cfIPv6URL      = "https://www.cloudflare.com/ips-v6"
 	cfLocationsURL = "https://raw.githubusercontent.com/Netrvin/cloudflare-colo-list/main/locations.json"
+	SpeedTestUrl   = "speed.cloudflare.com/__down?bytes=99999999"
 )
 
 var (
@@ -101,11 +106,12 @@ type BatchResult struct {
 
 // EdgeInfo holds details about the Cloudflare edge node
 type EdgeInfo struct {
-	ColoCode string        // e.g. IAD, HKG
-	City     string        // Mapped location name
-	Country  string        // Mapped country
-	Region   string        // Mapped region
-	Latency  time.Duration // TCP connect latency
+	ColoCode      string        // e.g. IAD, HKG
+	City          string        // Mapped location name
+	Country       string        // Mapped country
+	Region        string        // Mapped region
+	Latency       time.Duration // TCP connect latency
+	DownloadSpeed float64       // Download speed in MB/s
 }
 
 // CFLocation represents the structure of Cloudflare's locations.json
@@ -832,4 +838,483 @@ func ProbeTLS(ip string, port int, domain string) (bool, []string) {
 	}
 
 	return len(reasons) > 0, reasons
+}
+
+// SpeedTestSingleIP 针对单个 IP 进行多线程并发测速
+// 参数:
+//   - ip: 目标 IP 地址
+//   - port: 目标端口
+//   - targetURL: 测速文件地址 (例如: "speed.cloudflare.com/__down?bytes=99999999")
+//   - threads: 并发下载线程数 (压榨单 IP 带宽)
+//   - isTLS: 是否启用 TLS (对应 HTTPS)
+//
+// 返回值:
+//   - float64: 下载速度，单位 kB/s
+func SpeedTestSingleIP(ip string, port int, targetURL string, threads int, isTLS bool) float64 {
+	// 1. 规范化 URL 协议头
+	if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
+		if isTLS {
+			targetURL = "https://" + targetURL
+		} else {
+			targetURL = "http://" + targetURL
+		}
+	}
+
+	// 2. 构造强制指向指定 IP 的 Transport
+	targetAddr := net.JoinHostPort(ip, strconv.Itoa(port))
+	dialer := &net.Dialer{Timeout: 3 * time.Second}
+
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			// 忽略系统 DNS 解析，强行 Dial 我们传入的 IP:Port
+			return dialer.DialContext(ctx, "tcp", targetAddr)
+		},
+		DisableKeepAlives: true, // 测速完毕后立刻释放连接
+	}
+
+	if isTLS {
+		// 跳过证书域名校验，因为直接连 CDN 的 IP 经常会出现证书域名不匹配的问题
+		transport.TLSClientConfig = &tls.Config{
+			InsecureSkipVerify: true,
+		}
+	}
+
+	// 3. 构建 HTTP 客户端，限制最大测速时间为 5 秒
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   5 * time.Second,
+	}
+
+	var wg sync.WaitGroup
+	var totalBytes atomic.Int64 // 使用原子计数器防止多线程数据竞争
+
+	startTime := time.Now()
+
+	// 4. 发起多线程并发下载
+	for i := 0; i < threads; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+
+			// 每个线程都需要独立的 Request 对象
+			req, err := http.NewRequest(http.MethodGet, targetURL, nil)
+			if err != nil {
+				return
+			}
+			req.Header.Set("User-Agent", "Mozilla/5.0")
+			req.Close = true
+
+			resp, err := client.Do(req)
+			if err != nil {
+				return
+			}
+			defer resp.Body.Close()
+
+			// 分块读取并统计流量
+			buf := make([]byte, 32*1024) // 32KB 缓冲区
+			for {
+				n, err := resp.Body.Read(buf)
+				if n > 0 {
+					totalBytes.Add(int64(n)) // 累加下载的字节数
+				}
+				if err != nil {
+					break // 读取完毕或发生超时/错误
+				}
+			}
+		}()
+	}
+
+	// 等待所有线程执行完毕（或因 Timeout 超时退出）
+	wg.Wait()
+	duration := time.Since(startTime).Seconds()
+
+	if duration == 0 {
+		return 0
+	}
+
+	// 5. 计算最终速度 (转换为 kB/s)
+	speedBytesPerSec := float64(totalBytes.Load()) / duration
+	speedMBPerSec := speedBytesPerSec / 1024
+	return speedMBPerSec
+}
+
+// AutoBatchSpeedTestKept 针对检测通过的节点进行自适应并发测速 (全量保留输入节点版本)
+// 参数:
+//   - results: 上一步探测阶段返回的全量 BatchResult 列表
+//   - targetURL: 测速文件地址
+//   - threadsPerIP: 压榨单 IP 带宽的内部线程数
+//   - isTLS: 是否启用 TLS
+//
+// 返回值:
+//   - 返回与输入等长的列表，有效节点更新了下载速度，最后统一按照 速度降序->延迟升序 进行排序
+func AutoBatchSpeedTestKept(results []BatchResult, targetURL string, threadsPerIP int, isTLS bool) []BatchResult {
+	// 为了不破坏外部传入的原切片顺序（良好习惯），我们先深拷贝一份
+	finalResults := make([]BatchResult, len(results))
+	copy(finalResults, results)
+
+	// 1. 过滤：寻找需要测速的有效节点，记录它们在切片中的真实索引 (Index)
+	var validIndices []int
+	for i, r := range finalResults {
+		if r.Error == nil && r.Result != nil && r.Result.IsUsable && r.Result.IsCloudflareEdge {
+			if r.Result.IsTLS == isTLS {
+				validIndices = append(validIndices, i)
+			}
+		}
+	}
+
+	totalValid := len(validIndices)
+	if totalValid > 0 {
+		// 2. 测速专用的自适应并发算法
+		concurrency := totalValid / 3
+		if concurrency < 2 {
+			concurrency = 2
+		}
+		if concurrency > 8 {
+			concurrency = 8
+		}
+		if concurrency > totalValid {
+			concurrency = totalValid
+		}
+
+		fmt.Printf("🚀 开始测速: 共有 %d 个可用节点，启动 %d 个测速并发队列 (每个 IP %d 线程)...\n", totalValid, concurrency, threadsPerIP)
+
+		// 声明内部任务体，携带索引值
+		type job struct {
+			index  int
+			target BatchTarget
+		}
+		jobs := make(chan job, totalValid)
+		var wg sync.WaitGroup
+		var count atomic.Int32
+
+		// 3. 启动 Worker Pool
+		for i := 0; i < concurrency; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for j := range jobs {
+					// 执行单 IP 测速
+					speed := SpeedTestSingleIP(j.target.IP, j.target.Port, targetURL, threadsPerIP, isTLS)
+
+					// 利用传入的唯一 Index，安全地原地更新原切片的数据
+					res := finalResults[j.index].Result
+					if res.EdgeInfo == nil {
+						res.EdgeInfo = &EdgeInfo{ColoCode: "未知"}
+					}
+					res.EdgeInfo.DownloadSpeed = speed
+
+					// 打印进度
+					c := count.Add(1)
+					fmt.Printf("\r⏳ 测速进度: %d / %d", c, totalValid)
+				}
+			}()
+		}
+
+		// 4. 下发任务
+		for _, idx := range validIndices {
+			jobs <- job{
+				index:  idx,
+				target: finalResults[idx].Target,
+			}
+		}
+		close(jobs)
+
+		// 等待全部测速完毕
+		wg.Wait()
+		fmt.Println("\n✅ 测速完成!")
+
+	} else {
+		fmt.Println("⚠️ 没有找到可用的节点进行测速，直接按延迟排序原数据。")
+	}
+
+	// 5. 综合智能排序 (全量节点排序：速度大的在前，没速度的看延迟，死节点垫底)
+	sort.Slice(finalResults, func(i, j int) bool {
+		resI := finalResults[i].Result
+		resJ := finalResults[j].Result
+
+		var speedI, speedJ float64
+		var latI, latJ int64 = 99999999, 99999999
+
+		if resI != nil && resI.EdgeInfo != nil {
+			speedI = resI.EdgeInfo.DownloadSpeed
+			if resI.EdgeInfo.Latency > 0 {
+				latI = int64(resI.EdgeInfo.Latency)
+			}
+		}
+		if resJ != nil && resJ.EdgeInfo != nil {
+			speedJ = resJ.EdgeInfo.DownloadSpeed
+			if resJ.EdgeInfo.Latency > 0 {
+				latJ = int64(resJ.EdgeInfo.Latency)
+			}
+		}
+
+		// 优先级 A: 如果两个都有速度，按下载速度降序 (越快越靠前)
+		if speedI > 0 && speedJ > 0 {
+			return speedI > speedJ
+		}
+
+		// 优先级 B: 只有一个有速度，有速度的无条件排在前面
+		if speedI > 0 && speedJ <= 0 {
+			return true
+		}
+		if speedI <= 0 && speedJ > 0 {
+			return false
+		}
+
+		// 优先级 C: 两个都没有速度 (或者都是没被测速的节点)，按探测延迟升序 (越低越靠前)
+		return latI < latJ
+	})
+
+	return finalResults
+}
+
+// AutoBatchSpeedTest 针对检测通过的节点进行自适应并发测速,只会得到CF节点的下载速度
+// 参数:
+//   - results: 上一步探测阶段返回的 BatchResult 列表
+//   - targetURL: 测速文件地址
+//   - threadsPerIP: 压榨单 IP 带宽的内部线程数 (建议 3-5)
+//   - isTLS: 是否启用 TLS
+func AutoBatchSpeedTest(results []BatchResult, targetURL string, threadsPerIP int, isTLS bool) []BatchResult {
+	// 1. 过滤：只对 "成功且可用" 的节点进行测速，剔除死节点
+	var validTargets []BatchResult
+	for _, r := range results {
+		if r.Error == nil && r.Result != nil && r.Result.IsUsable && r.Result.IsCloudflareEdge {
+			if r.Result.IsTLS == isTLS {
+				validTargets = append(validTargets, r)
+			}
+		}
+	}
+
+	total := len(validTargets)
+	if total == 0 {
+		return validTargets
+	}
+
+	// 2. 测速专用的自适应并发算法
+	concurrency := total / 3
+	if concurrency < 2 {
+		concurrency = 2
+	}
+	if concurrency > 8 {
+		concurrency = 8
+	}
+	if concurrency > total {
+		concurrency = total
+	}
+
+	fmt.Printf("🚀 开始测速: 共有 %d 个可用节点，启动 %d 个测速并发队列 (每个 IP %d 线程)...\n", total, concurrency, threadsPerIP)
+
+	jobs := make(chan BatchResult, total)
+	resChan := make(chan BatchResult, total) // 容量等于总数，不会阻塞
+	var wg sync.WaitGroup
+
+	// 3. 启动 Worker Pool
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobs {
+				speed := SpeedTestSingleIP(job.Target.IP, job.Target.Port, targetURL, threadsPerIP, isTLS)
+
+				if job.Result.EdgeInfo == nil {
+					job.Result.EdgeInfo = &EdgeInfo{ColoCode: "未知"}
+				}
+				job.Result.EdgeInfo.DownloadSpeed = speed
+
+				resChan <- job
+			}
+		}()
+	}
+
+	// 4. 下发任务并关闭 jobs Channel
+	for _, t := range validTargets {
+		jobs <- t
+	}
+	close(jobs)
+
+	// 5. 在主 Goroutine 中安全地收集结果并打印进度
+	var finalResults []BatchResult
+	for i := 1; i <= total; i++ {
+		// 因为 resChan 容量足够，这里直接阻塞等待每个结果返回
+		finalResults = append(finalResults, <-resChan)
+		fmt.Printf("\r⏳ 测速进度: %d / %d", i, total)
+	}
+
+	// 6. 等待所有 Worker 安全退出 (收尾工作)
+	wg.Wait()
+	fmt.Println("\n✅ 测速完成!")
+
+	// 7. 自动按速度降序排序
+	sort.Slice(finalResults, func(i, j int) bool {
+		return finalResults[i].Result.EdgeInfo.DownloadSpeed > finalResults[j].Result.EdgeInfo.DownloadSpeed
+	})
+
+	return finalResults
+}
+
+// -----------------------------------------------------------------------------
+// 1. 手动指定并发的 BatchSpeedTest
+// -----------------------------------------------------------------------------
+
+// BatchSpeedTest 针对检测通过的节点进行测速 (手动指定测速并发队列数)
+// 参数:
+//   - results: 上一步探测阶段返回的 BatchResult 列表
+//   - targetURL: 测速文件地址
+//   - concurrency: 同时测速的 IP 数量 (即测速 Worker 数量)
+//   - threadsPerIP: 压榨单 IP 带宽的内部线程数
+//   - isTLS: 是否启用 TLS
+func BatchSpeedTest(results []BatchResult, targetURL string, concurrency int, threadsPerIP int, isTLS bool) []BatchResult {
+	var validTargets []BatchResult
+	for _, r := range results {
+		if r.Error == nil && r.Result != nil && r.Result.IsUsable && r.Result.IsCloudflareEdge {
+			if r.Result.IsTLS == isTLS {
+				validTargets = append(validTargets, r)
+			}
+		}
+	}
+
+	total := len(validTargets)
+	if total == 0 {
+		return validTargets
+	}
+
+	if concurrency <= 0 {
+		concurrency = 1
+	}
+	if concurrency > total {
+		concurrency = total
+	}
+
+	fmt.Printf("🚀 开始测速: 共有 %d 个可用节点，启动 %d 个测速并发队列 (每个 IP %d 线程)...\n", total, concurrency, threadsPerIP)
+
+	jobs := make(chan BatchResult, total)
+	resChan := make(chan BatchResult, total)
+	var wg sync.WaitGroup
+
+	// 启动 Worker Pool
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobs {
+				speed := SpeedTestSingleIP(job.Target.IP, job.Target.Port, targetURL, threadsPerIP, isTLS)
+
+				if job.Result.EdgeInfo == nil {
+					job.Result.EdgeInfo = &EdgeInfo{ColoCode: "未知"}
+				}
+				job.Result.EdgeInfo.DownloadSpeed = speed
+
+				resChan <- job
+			}
+		}()
+	}
+
+	// 下发任务
+	for _, t := range validTargets {
+		jobs <- t
+	}
+	close(jobs)
+
+	// 主 Goroutine 单线程收集结果，安全打印进度
+	var finalResults []BatchResult
+	for i := 1; i <= total; i++ {
+		finalResults = append(finalResults, <-resChan)
+		fmt.Printf("\r⏳ 测速进度: %d / %d", i, total)
+	}
+
+	wg.Wait()
+	fmt.Println("\n✅ 测速完成!")
+
+	sort.Slice(finalResults, func(i, j int) bool {
+		return finalResults[i].Result.EdgeInfo.DownloadSpeed > finalResults[j].Result.EdgeInfo.DownloadSpeed
+	})
+
+	return finalResults
+}
+
+// -----------------------------------------------------------------------------
+// 2. 简易版本的批量测速 (不需要前置探测，拿到 IP 直接测)
+// -----------------------------------------------------------------------------
+
+// SimpleSpeedResult 简易测速结果
+type SimpleSpeedResult struct {
+	IP            string
+	Port          int
+	DownloadSpeed float64
+}
+
+// BatchSpeedTestSimple 提供直接传入 IP:Port 字符串切片进行暴力测速的功能
+// (注意：此方法会跳过 CF 节点判断和可用性探测，直接开测)
+func BatchSpeedTestSimple(ipPorts []string, defaultPort int, targetURL string, concurrency int, threadsPerIP int, isTLS bool) []SimpleSpeedResult {
+	total := len(ipPorts)
+	if total == 0 {
+		return []SimpleSpeedResult{}
+	}
+
+	if concurrency <= 0 {
+		concurrency = 1
+	}
+	if concurrency > total {
+		concurrency = total
+	}
+
+	fmt.Printf("🚀 开始简易批量测速: 共有 %d 个目标，启动 %d 个测速并发队列 (每个 IP %d 线程)...\n", total, concurrency, threadsPerIP)
+
+	type job struct {
+		ip   string
+		port int
+	}
+
+	jobs := make(chan job, total)
+	resChan := make(chan SimpleSpeedResult, total)
+	var wg sync.WaitGroup
+
+	// 启动 Worker Pool
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range jobs {
+				speed := SpeedTestSingleIP(j.ip, j.port, targetURL, threadsPerIP, isTLS)
+				resChan <- SimpleSpeedResult{
+					IP:            j.ip,
+					Port:          j.port,
+					DownloadSpeed: speed,
+				}
+			}
+		}()
+	}
+
+	// 下发任务
+	for _, ipStr := range ipPorts {
+		ip := ipStr
+		port := defaultPort
+		if strings.Contains(ipStr, ":") {
+			parsedIP, parsedPortStr, err := net.SplitHostPort(ipStr)
+			if err == nil {
+				ip = parsedIP
+				if p, err := strconv.Atoi(parsedPortStr); err == nil {
+					port = p
+				}
+			}
+		}
+		jobs <- job{ip: ip, port: port}
+	}
+	close(jobs)
+
+	// 收集结果并打印进度
+	var finalResults []SimpleSpeedResult
+	for i := 1; i <= total; i++ {
+		finalResults = append(finalResults, <-resChan)
+		fmt.Printf("\r⏳ 测速进度: %d / %d", i, total)
+	}
+
+	wg.Wait()
+	fmt.Println("\n✅ 测速完成!")
+
+	sort.Slice(finalResults, func(i, j int) bool {
+		return finalResults[i].DownloadSpeed > finalResults[j].DownloadSpeed
+	})
+
+	return finalResults
 }

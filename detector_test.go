@@ -1,5 +1,10 @@
 package cfrpdetector
 
+import (
+	"fmt"
+	"testing"
+)
+
 //import (
 //	"crypto/tls"
 //	"encoding/json"
@@ -801,3 +806,8 @@ package cfrpdetector
 //
 //	return len(reasons) > 0, reasons
 //}
+
+func TestSpeedTestSingleIP(t *testing.T) {
+	singleIP := SpeedTestSingleIP("216.40.86.189", 30000, "speed.cloudflare.com/__down?bytes=99999999", 3, true)
+	fmt.Println(singleIP)
+}
