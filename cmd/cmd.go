@@ -25,9 +25,13 @@ type JobResult struct {
 
 func main() {
 	domain := flag.String("domain", "", "Cloudflare domain to verify usability (e.g. example.com)")
-	inputFile := flag.String("i", "", "Input file containing IP:Port targets (CSV or TXT)")
-	outputFile := flag.String("o", "", "Output CSV file for results")
-	concurrency := flag.Int("c", 10, "Number of concurrent detection tasks")
+	flag.StringVar(domain, "d", "", "Shorthand for -domain")
+	inputFile := flag.String("input", "", "Input file containing IP:Port targets (CSV or TXT)")
+	flag.StringVar(inputFile, "i", "", "Shorthand for -input")
+	outputFile := flag.String("output", "", "Output CSV file for results")
+	flag.StringVar(inputFile, "o", "", "Shorthand for -output")
+	concurrency := flag.Int("con", 1, "Number of concurrent detection tasks")
+	flag.IntVar(concurrency, "c", 1, "Shorthand for -con")
 	flag.Parse()
 
 	// Pre-fetch CIDR data in background
@@ -74,9 +78,12 @@ func main() {
 		fmt.Println("Options:")
 		flag.PrintDefaults()
 		fmt.Println("\nExamples:")
-		fmt.Println("  cfrp-detector 1.1.1.1:443 -domain example.com")
-		fmt.Println("  cfrp-detector 1.1.1.1 443 2.2.2.2:80 -o result.csv")
+		fmt.Println("  cfrp-detector 1.1.1.1:443")
+		fmt.Println("  cfrp-detector 1.1.1.1:443 1.1.1.2:443")
+		fmt.Println("  cfrp-detector 1.1.1.1:443 -d example.com")
 		fmt.Println("  cfrp-detector -i ips.txt -o out.csv")
+		fmt.Println("  cfrp-detector -i ips.txt -o out.csv -c 50")
+		fmt.Println("  cfrp-detector 1.1.1.1 443 2.2.2.2:80 -o result.csv")
 		os.Exit(1)
 	}
 
@@ -89,14 +96,20 @@ func main() {
 	for i, t := range targets {
 		libTargets[i] = cfrpdetector.BatchTarget{IP: t.IP, Port: t.Port}
 	}
-
-	results := cfrpdetector.DetectBatch(libTargets, *domain, *concurrency)
+	if *concurrency <= 0 {
+		fmt.Println("⚠️  Warning: -c must be greater than 0. Default is 1.")
+		return
+	}
+	var results []cfrpdetector.BatchResult
+	//如果传递了concurrency
+	if *concurrency > 1 {
+		results = cfrpdetector.DetectBatch(libTargets, *domain, *concurrency)
+	} else {
+		results = cfrpdetector.AutoDetectBatch(libTargets, *domain)
+	}
 
 	// 4. Output results
 	var jobResults []JobResult
-	if len(targets) > 1 {
-		fmt.Printf("🚀 Detecting %d targets with concurrency %d...\n", len(targets), *concurrency)
-	}
 
 	for _, r := range results {
 		jr := JobResult{

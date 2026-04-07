@@ -24,8 +24,11 @@ const (
 )
 
 var (
-	// Cache for CIDR ranges
-	cidrCache      []netip.Prefix
+	// Exported Global Variables for CIDR ranges
+	CFRangesV4 []netip.Prefix
+	CFRangesV6 []netip.Prefix
+
+	// 恢复：用于控制常驻服务时的内存定期刷新机制
 	cidrUpdateTime time.Time
 	cidrMutex      sync.RWMutex
 
@@ -55,6 +58,20 @@ var (
 		Transport: sharedTransport,
 	}
 )
+
+// init 在外部程序 (如 main) import 本包时自动执行
+func init() {
+	// 启动时预热：优先读本地磁盘缓存，如果没有再走网络。
+	// 这样保证程序跑起来后的第一次检测就是极速的。
+	v4, v6, err := loadCFRanges()
+	if err == nil {
+		CFRangesV4 = v4
+		CFRangesV6 = v6
+		cidrUpdateTime = time.Now()
+	} else {
+		fmt.Fprintf(os.Stderr, "[cfrpdetector] Warning: Initial CIDR load failed: %v\n", err)
+	}
+}
 
 // Result holds the detection outcome
 type Result struct {
@@ -290,7 +307,9 @@ func AutoDetectBatch(targets []BatchTarget, domain string) []BatchResult {
 	if concurrency > total {
 		concurrency = total
 	}
-
+	if len(targets) > 1 {
+		fmt.Printf("🚀 Detecting %d targets with concurrency %d...\n", len(targets), concurrency)
+	}
 	return DetectBatch(targets, domain, concurrency)
 }
 
@@ -527,14 +546,23 @@ func IsCloudflareIP(ipStr string) (bool, error) {
 		return false, fmt.Errorf("invalid IP: %v", err)
 	}
 
-	ranges, err := getCFRanges()
+	// 调用 getCFRanges，利用 RWMutex 安全读取，并且会在过期时自动刷新
+	v4Ranges, v6Ranges, err := getCFRanges()
 	if err != nil {
 		return false, err
 	}
 
-	for _, prefix := range ranges {
-		if prefix.Contains(ip) {
-			return true, nil
+	if ip.Is4() {
+		for _, prefix := range v4Ranges {
+			if prefix.Contains(ip) {
+				return true, nil
+			}
+		}
+	} else if ip.Is6() {
+		for _, prefix := range v6Ranges {
+			if prefix.Contains(ip) {
+				return true, nil
+			}
 		}
 	}
 	return false, nil
@@ -605,43 +633,49 @@ func fetchOrLoad(url, prefix, ext string, maxAge time.Duration) ([]byte, error) 
 	return data, nil
 }
 
-func getCFRanges() ([]netip.Prefix, error) {
+func getCFRanges() ([]netip.Prefix, []netip.Prefix, error) {
+	// 这里恢复了你的懒加载和内存过期控制机制
 	cidrMutex.RLock()
 	if !cidrUpdateTime.IsZero() && time.Since(cidrUpdateTime) < cacheDuration {
-		cached := cidrCache
+		v4 := CFRangesV4
+		v6 := CFRangesV6
 		cidrMutex.RUnlock()
-		return cached, nil
+		return v4, v6, nil
 	}
 	cidrMutex.RUnlock()
 
 	cidrMutex.Lock()
 	defer cidrMutex.Unlock()
 
+	// Double check
 	if !cidrUpdateTime.IsZero() && time.Since(cidrUpdateTime) < cacheDuration {
-		return cidrCache, nil
+		return CFRangesV4, CFRangesV6, nil
 	}
 
-	prefixes, err := loadCFRanges()
+	v4Prefixes, v6Prefixes, err := loadCFRanges()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	cidrCache = prefixes
+	CFRangesV4 = v4Prefixes
+	CFRangesV6 = v6Prefixes
 	cidrUpdateTime = time.Now()
-	return prefixes, nil
+	return v4Prefixes, v6Prefixes, nil
 }
 
-func loadCFRanges() ([]netip.Prefix, error) {
-	var prefixes []netip.Prefix
+func loadCFRanges() ([]netip.Prefix, []netip.Prefix, error) {
+	var v4Prefixes []netip.Prefix
+	var v6Prefixes []netip.Prefix
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 
 	urls := []struct {
 		url    string
 		prefix string
+		isV6   bool
 	}{
-		{cfIPv4URL, "ips-v4"},
-		{cfIPv6URL, "ips-v6"},
+		{cfIPv4URL, "ips-v4", false},
+		{cfIPv6URL, "ips-v6", true},
 	}
 
 	errChan := make(chan error, len(urls))
@@ -651,6 +685,7 @@ func loadCFRanges() ([]netip.Prefix, error) {
 		go func(u struct {
 			url    string
 			prefix string
+			isV6   bool
 		}) {
 			defer wg.Done()
 			data, err := fetchOrLoad(u.url, u.prefix, ".txt", 7*24*time.Hour)
@@ -671,7 +706,11 @@ func loadCFRanges() ([]netip.Prefix, error) {
 				}
 			}
 			mu.Lock()
-			prefixes = append(prefixes, localPrefixes...)
+			if u.isV6 {
+				v6Prefixes = append(v6Prefixes, localPrefixes...)
+			} else {
+				v4Prefixes = append(v4Prefixes, localPrefixes...)
+			}
 			mu.Unlock()
 		}(u)
 	}
@@ -679,13 +718,13 @@ func loadCFRanges() ([]netip.Prefix, error) {
 	wg.Wait()
 	close(errChan)
 
-	if len(prefixes) == 0 {
+	if len(v4Prefixes) == 0 && len(v6Prefixes) == 0 {
 		if err, ok := <-errChan; ok {
-			return nil, err
+			return nil, nil, err
 		}
-		return nil, fmt.Errorf("empty cidr list")
+		return nil, nil, fmt.Errorf("empty cidr list")
 	}
-	return prefixes, nil
+	return v4Prefixes, v6Prefixes, nil
 }
 
 // ProbeHTTP probes the target IP and port using the given protocol and domain SNI/Host
