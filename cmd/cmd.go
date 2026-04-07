@@ -73,7 +73,8 @@ func main() {
 	}
 
 	if cfg.Domain == "" {
-		fmt.Println("⚠️  Warning: No -domain provided. Usability check will use default domain.")
+		fmt.Println("⚠️  Warning: No -domain/-d provided. Check will use default domain www.cloudflare.com.")
+		cfg.Domain = "www.cloudflare.com"
 	}
 
 	// 2. 执行核心检测逻辑
@@ -90,7 +91,7 @@ func main() {
 func parseFlags() Config {
 	var cfg Config
 
-	flag.StringVar(&cfg.Domain, "domain", "", "Cloudflare domain to verify usability (e.g. example.com)")
+	flag.StringVar(&cfg.Domain, "domain", "", "Cloudflare domain to verify usability (default www.cloudflare.com)")
 	flag.StringVar(&cfg.Domain, "d", "", "Shorthand for -domain")
 
 	flag.StringVar(&cfg.InputFile, "input", "", "Input file containing IP:Port targets (CSV, TXT, or JSON)")
