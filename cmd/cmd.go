@@ -80,9 +80,9 @@ func main() {
 		fmt.Println("⚠️  Warning: No -domain/-d provided. Check will use default domain www.cloudflare.com.")
 		cfg.Domain = "www.cloudflare.com"
 	}
-
-	cfrpdetector.IncreaseFDLimit(10000)
-
+	if len(targets) > 1000 {
+		cfrpdetector.IncreaseFDLimit(10000)
+	}
 	// 2. 执行核心检测逻辑
 	jobResults := executeDetection(targets, cfg)
 
